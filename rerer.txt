@@ -13,3 +13,97 @@ def normalize_company(s: str) -> str:
     tokens = s.split()
     tokens = [t for t in tokens if t not in LEGAL_SUFFIXES]
     return " ".join(tokens)
+
+
+#!/usr/bin/env python
+"""
+  python a.py data.zip qr.mp4
+  python a.py data.zip qr.mp4 --cols 8 --rows 2 --chunk 250 --hold 2
+  pythona.py data.zip qr.mp4 --png-dir screens    
+
+"""
+import argparse, struct, sys, zlib
+from pathlib import Path
+import cv2, numpy as np, qrcode
+from qrcode.constants import ERROR_CORRECT_L, ERROR_CORRECT_M, ERROR_CORRECT_Q
+
+HDR = struct.Struct(">2sIII")  # magic, seq, total, crc32(piece) = 14 bytes (must match zip_from_qr.py)
+MAGIC = b"ZQ"
+EC = {"L": ERROR_CORRECT_L, "M": ERROR_CORRECT_M, "Q": ERROR_CORRECT_Q}
+MAGICS = [(b"PK\x03\x04", "zip"), (b"PK\x05\x06", "zip"), (b"\xfd7zXZ\x00", "xz"), (b"\x28\xb5\x2f\xfd", "zstd"),
+          (b"\x1f\x8b", "gzip"), (b"BZh", "bzip2"), (b"7z\xbc\xaf\x27\x1c", "7z"), (b"\x04\x22\x4d\x18", "lz4")]
+
+
+def detect_format(data: bytes) -> str:
+    return next((name for m, name in MAGICS if data.startswith(m)), "unknown")
+
+
+def qr_matrix(data: bytes, ec: str):
+    q = qrcode.QRCode(error_correction=EC[ec], border=2, box_size=1)
+    q.add_data(data, optimize=0)
+    q.make(fit=True)
+    return (1 - np.array(q.get_matrix(), dtype=np.uint8)) * 255
+
+
+def encode(src, out_video, cols=8, rows=2, chunk=250, ec="M", width=1920, height=1080,
+           hold=2.0, fps=30, png_dir=None):
+    src, out_video = Path(src), Path(out_video)
+    out_video.parent.mkdir(parents=True, exist_ok=True)
+    if png_dir:
+        Path(png_dir).mkdir(parents=True, exist_ok=True)
+    data = src.read_bytes()
+    fmt = detect_format(data)
+    if fmt == "unknown":
+        print("note: not a recognised compressed format; encoding its raw bytes anyway", file=sys.stderr)
+
+    pieces = [data[i:i + chunk] for i in range(0, len(data), chunk)] or [b""]
+    total = len(pieces)
+    per = cols * rows
+    cw, ch = width // cols, height // rows
+    side = min(cw, ch) - 16  # margin between codes
+    vw = cv2.VideoWriter(str(out_video), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+    if not vw.isOpened():
+        raise SystemExit(f"cannot open {out_video} for writing")
+
+    n_screens, min_px = 0, 10 ** 9
+    for s in range(0, total, per):  # one screen at a time: frames stream to disk, nothing piles up in memory
+        frame = np.full((height, width), 255, np.uint8)
+        for k, i in enumerate(range(s, min(s + per, total))):
+            m = qr_matrix(HDR.pack(MAGIC, i, total, zlib.crc32(pieces[i])) + pieces[i], ec)
+            scale = max(1, side // m.shape[0])
+            min_px = min(min_px, scale)
+            img = cv2.resize(m, (m.shape[1] * scale, m.shape[0] * scale), interpolation=cv2.INTER_NEAREST)
+            r, c = divmod(k, cols)
+            y, x = r * ch + (ch - img.shape[0]) // 2, c * cw + (cw - img.shape[1]) // 2
+            if y < 0 or x < 0:
+                vw.release()
+                raise SystemExit("QR code does not fit its cell: lower --chunk or raise --width/--height")
+            frame[y:y + img.shape[0], x:x + img.shape[1]] = img
+        n_screens += 1
+        if png_dir:
+            cv2.imwrite(str(Path(png_dir) / f"screen_{n_screens:04d}.png"), frame)
+        bgr = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+        for _ in range(int(hold * fps)):
+            vw.write(bgr)
+    vw.release()
+
+    if min_px < 3:
+        print(f"warning: only {min_px}px per QR module - likely unreadable after recording. "
+              f"Lower --chunk or raise resolution.", file=sys.stderr)
+    secs = n_screens * hold
+    print(f"{len(data)} B {fmt} -> {total} QR codes ({chunk} B each) -> {n_screens} screens ({cols}x{rows}), "
+          f"{min_px}px/module\nwrote {out_video}  ({secs:.0f}s = {secs / 60:.1f} min)")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Encode a compressed file into a QR-code video.")
+    ap.add_argument("input_file"); ap.add_argument("output_mp4")
+    ap.add_argument("--cols", type=int, default=8); ap.add_argument("--rows", type=int, default=2)
+    ap.add_argument("--chunk", type=int, default=250, help="bytes of the file per QR code (250 = 3px/module at 8x2 on 1080p)")
+    ap.add_argument("--ec", default="M", choices=list(EC), help="QR error correction level")
+    ap.add_argument("--width", type=int, default=1920); ap.add_argument("--height", type=int, default=1080)
+    ap.add_argument("--hold", type=float, default=2.0, help="seconds each screen is shown")
+    ap.add_argument("--fps", type=int, default=30)
+    ap.add_argument("--png-dir", default=None, help="optional: also save each screen as a PNG here")
+    a = ap.parse_args()
+    encode(a.input_file, a.output_mp4, a.cols, a.rows, a.chunk, a.ec, a.width, a.height, a.hold, a.fps, a.png_dir)
